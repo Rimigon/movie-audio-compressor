@@ -4,11 +4,16 @@ import os from 'node:os';
 import path from 'node:path';
 
 const candidates = [
+  process.env.CHROME_PATH,
   'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
   'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
   'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe'
-];
+  'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+  '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser'
+].filter(Boolean);
 const browser = candidates.find(existsSync);
 if (!browser) {
   console.log('Chromium-браузер не найден, smoke-тест пропущен');
@@ -102,6 +107,7 @@ try {
     `${base}/json/new?${encodeURIComponent(`chrome-extension://${extensionId}/offscreen.html`)}`,
     { method: 'PUT' }
   )).json();
+  await sleep(500);
 
   const workletResult = await evaluate(page.webSocketDebuggerUrl, `(async () => {
     async function render(volume) {
@@ -469,6 +475,259 @@ try {
   console.log('Оффскрин-документ:', JSON.stringify(offscreenCheck));
   if (offscreenCheck.filtered.length !== 1 || !offscreenCheck.response?.ok) {
     throw new Error('оффскрин-документ не находится через getContexts');
+  }
+
+  // Автовключение по доменам из настроек
+  await evaluate(serviceWorkerUrl, `(async () => {
+    await chrome.storage.local.set({ autoDomains: ['rutube.ru'] });
+    await chrome.offscreen.createDocument({
+      url: 'offscreen.html',
+      reasons: ['USER_MEDIA', 'AUDIO_PLAYBACK'],
+      justification: 'smoke test'
+    });
+    return 'ok';
+  })()`);
+
+  let autoOffscreenUrl = null;
+  for (let attempt = 0; attempt < 30 && !autoOffscreenUrl; attempt++) {
+    await sleep(150);
+    let targets = [];
+    try {
+      targets = await (await fetch(`${base}/json/list`)).json();
+    } catch {
+      continue;
+    }
+    const target = targets.find(
+      (t) => t.type === 'background_page' && t.url.endsWith('/offscreen.html')
+    );
+    if (target) autoOffscreenUrl = target.webSocketDebuggerUrl;
+  }
+  if (!autoOffscreenUrl) throw new Error('оффскрин-документ не появился для автовключения');
+
+  const autoPatched = await evaluate(autoOffscreenUrl, `(async () => {
+    for (let i = 0; i < 60 && typeof start !== 'function'; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    navigator.mediaDevices.getUserMedia = async () => {
+      const ac = new AudioContext();
+      const osc = ac.createOscillator();
+      const gain = ac.createGain();
+      const dest = ac.createMediaStreamDestination();
+      osc.frequency.value = 440;
+      gain.gain.value = 0.2;
+      osc.connect(gain).connect(dest);
+      osc.start();
+      await ac.resume();
+      window.__fakeAudio = ac;
+      return dest.stream;
+    };
+    return typeof start;
+  })()`);
+  if (autoPatched !== 'function') throw new Error('оффскрин-скрипт не загрузился для автовключения');
+
+  const autoTab = JSON.parse(await evaluate(serviceWorkerUrl, `(async () => {
+    const tab = await chrome.tabs.create({ url: 'about:blank', active: false });
+    const originalGet = chrome.tabs.get.bind(chrome.tabs);
+    chrome.tabs.get = async (tabId) => {
+      const current = await originalGet(tabId);
+      if (tabId === tab.id) return { ...current, url: 'https://www.rutube.ru/video/123' };
+      return current;
+    };
+    return JSON.stringify({ tabId: tab.id });
+  })()`));
+
+  const autoOn = JSON.parse(await evaluate(popup.webSocketDebuggerUrl, `(async () => {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const tabId = ${autoTab.tabId};
+    const enabled = await chrome.runtime.sendMessage({
+      type: 'autoEnable',
+      tabId,
+      url: 'https://www.rutube.ru/video/123'
+    });
+    await wait(500);
+    return JSON.stringify({
+      enabled,
+      state: await chrome.runtime.sendMessage({ type: 'getState', tabId }),
+      session: await chrome.storage.session.get(['activeTabId', 'activeMode', 'autoTabId'])
+    });
+  })()`));
+  console.log('Автовключение по домену:', JSON.stringify(autoOn));
+  if (
+    !autoOn.enabled.ok ||
+    !autoOn.enabled.started ||
+    autoOn.enabled.matched !== 'rutube.ru' ||
+    !autoOn.state.processing ||
+    autoOn.state.mode !== 'compressor' ||
+    autoOn.session.activeTabId !== autoTab.tabId ||
+    autoOn.session.activeMode !== 'compressor' ||
+    autoOn.session.autoTabId !== autoTab.tabId
+  ) {
+    throw new Error('компрессор не включился сам на домене из настроек');
+  }
+
+  const staleEnded = JSON.parse(await evaluate(popup.webSocketDebuggerUrl, `(async () => {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const tabId = ${autoTab.tabId};
+    const before = await chrome.storage.session.get([
+      'activeTabId',
+      'activeMode',
+      'activeCaptureId',
+      'autoTabId'
+    ]);
+    chrome.runtime.sendMessage({ type: 'stream-ended', tabId, captureId: 'stale-capture' }).catch(() => {});
+    await wait(300);
+    return JSON.stringify({
+      before,
+      state: await chrome.runtime.sendMessage({ type: 'getState', tabId }),
+      after: await chrome.storage.session.get([
+        'activeTabId',
+        'activeMode',
+        'activeCaptureId',
+        'autoTabId'
+      ])
+    });
+  })()`));
+  console.log('Запоздавший stream-ended:', JSON.stringify(staleEnded));
+  if (
+    !staleEnded.before.activeCaptureId ||
+    !staleEnded.state.processing ||
+    staleEnded.after.activeCaptureId !== staleEnded.before.activeCaptureId ||
+    staleEnded.after.activeTabId !== autoTab.tabId ||
+    staleEnded.after.autoTabId !== autoTab.tabId
+  ) {
+    throw new Error('запоздавший stream-ended сбросил новый захват');
+  }
+
+  const autoOff = JSON.parse(await evaluate(popup.webSocketDebuggerUrl, `(async () => {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const tabId = ${autoTab.tabId};
+    const toggle = await chrome.runtime.sendMessage({ type: 'toggle', tabId });
+    await wait(400);
+    const state = await chrome.runtime.sendMessage({ type: 'getState', tabId });
+    const session = await chrome.storage.session.get(['activeTabId', 'activeMode', 'autoTabId', 'autoSuppressed']);
+    const retry = await chrome.runtime.sendMessage({
+      type: 'autoEnable',
+      tabId,
+      url: 'https://rutube.ru/video/2'
+    });
+    const notAuto = await chrome.runtime.sendMessage({
+      type: 'autoEnable',
+      tabId,
+      url: 'https://example.com/'
+    });
+    return JSON.stringify({ toggle, state, session, retry, notAuto });
+  })()`));
+  console.log('Ручное выключение на домене и чужой домен:', JSON.stringify(autoOff));
+  if (
+    !autoOff.toggle.ok ||
+    autoOff.state.processing ||
+    autoOff.state.mode !== null ||
+    autoOff.session.activeTabId != null ||
+    autoOff.session.autoTabId != null ||
+    !autoOff.session.autoSuppressed?.[autoTab.tabId] ||
+    autoOff.retry.started ||
+    autoOff.retry.matched !== 'rutube.ru' ||
+    autoOff.notAuto.started ||
+    autoOff.notAuto.matched !== null
+  ) {
+    throw new Error('ручное выключение или проверка домена сработали неверно');
+  }
+
+  const optionsPage = await (await fetch(
+    `${base}/json/new?${encodeURIComponent(`chrome-extension://${extensionId}/options.html`)}`,
+    { method: 'PUT' }
+  )).json();
+  await sleep(400);
+
+  const optionsResult = JSON.parse(await evaluate(optionsPage.webSocketDebuggerUrl, `(async () => {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    await chrome.storage.local.set({ autoDomains: [] });
+    await wait(200);
+    const form = document.getElementById('addForm');
+    const input = document.getElementById('domainInput');
+    const error = document.getElementById('formError');
+
+    input.value = 'not a domain';
+    form.requestSubmit();
+    await wait(100);
+    const invalid = {
+      errorVisible: !error.hidden,
+      errorText: error.textContent,
+      stored: (await chrome.storage.local.get('autoDomains')).autoDomains
+    };
+
+    input.value = 'https://www.Rutube.ru/video/123';
+    form.requestSubmit();
+    await wait(300);
+    const afterAdd = {
+      stored: (await chrome.storage.local.get('autoDomains')).autoDomains,
+      names: [...document.querySelectorAll('.domain-name')].map((el) => el.textContent),
+      emptyHidden: document.getElementById('emptyHint').hidden,
+      errorHidden: error.hidden
+    };
+
+    input.value = 'https://www.rutube.ru/video/2';
+    form.requestSubmit();
+    await wait(200);
+    const duplicate = {
+      stored: (await chrome.storage.local.get('autoDomains')).autoDomains,
+      noticeVisible: !document.getElementById('formNotice').hidden,
+      noticeText: document.getElementById('formNotice').textContent,
+      names: [...document.querySelectorAll('.domain-name')].map((el) => el.textContent)
+    };
+
+    document.querySelector('.remove').click();
+    await wait(300);
+    const afterRemove = {
+      stored: (await chrome.storage.local.get('autoDomains')).autoDomains,
+      names: [...document.querySelectorAll('.domain-name')].map((el) => el.textContent),
+      emptyHidden: document.getElementById('emptyHint').hidden
+    };
+
+    input.value = 'm.rutube.ru';
+    form.requestSubmit();
+    await wait(200);
+    input.value = 'rutube.ru';
+    form.requestSubmit();
+    await wait(300);
+    const replaced = {
+      stored: (await chrome.storage.local.get('autoDomains')).autoDomains,
+      names: [...document.querySelectorAll('.domain-name')].map((el) => el.textContent)
+    };
+    document.querySelector('.remove').click();
+    await wait(300);
+    const afterReplaceRemove = {
+      stored: (await chrome.storage.local.get('autoDomains')).autoDomains,
+      names: [...document.querySelectorAll('.domain-name')].map((el) => el.textContent),
+      emptyHidden: document.getElementById('emptyHint').hidden
+    };
+    return JSON.stringify({ invalid, afterAdd, duplicate, afterRemove, replaced, afterReplaceRemove });
+  })()`));
+  console.log('Страница настроек:', JSON.stringify(optionsResult));
+  if (
+    !optionsResult.invalid.errorVisible ||
+    optionsResult.invalid.stored.length !== 0 ||
+    optionsResult.afterAdd.stored.length !== 1 ||
+    optionsResult.afterAdd.stored[0] !== 'rutube.ru' ||
+    optionsResult.afterAdd.names[0] !== 'rutube.ru' ||
+    !optionsResult.afterAdd.emptyHidden ||
+    !optionsResult.afterAdd.errorHidden ||
+    optionsResult.duplicate.stored.length !== 1 ||
+    optionsResult.duplicate.stored[0] !== 'rutube.ru' ||
+    optionsResult.duplicate.names.length !== 1 ||
+    !optionsResult.duplicate.noticeVisible ||
+    !optionsResult.duplicate.noticeText.includes('уже входит') ||
+    optionsResult.afterRemove.stored.length !== 0 ||
+    optionsResult.afterRemove.names.length !== 0 ||
+    optionsResult.afterRemove.emptyHidden ||
+    optionsResult.replaced.stored.length !== 1 ||
+    optionsResult.replaced.stored[0] !== 'rutube.ru' ||
+    optionsResult.replaced.names.length !== 1 ||
+    optionsResult.afterReplaceRemove.stored.length !== 0 ||
+    optionsResult.afterReplaceRemove.names.length !== 0 ||
+    optionsResult.afterReplaceRemove.emptyHidden
+  ) {
+    throw new Error('страница настроек не сохраняет или не удаляет домены');
   }
   console.log('OK');
 } finally {

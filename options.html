@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>Тихие диалоги — постоянное включение</title>
+    <link rel="stylesheet" href="options.css">
+  </head>
+  <body>
+    <main class="page">
+      <header class="header">
+        <img class="logo" src="icons/icon48.png" width="40" height="40" alt="">
+        <div>
+          <h1>Тихие диалоги</h1>
+          <p class="subtitle">Постоянное включение компрессора по сайтам</p>
+        </div>
+      </header>
+
+      <section class="card" aria-labelledby="listTitle">
+        <h2 id="listTitle">Сайты с постоянным компрессором</h2>
+        <p class="hint">Домен действует и на его поддомены. Протокол, путь и <code>www.</code> отбрасываются.</p>
+
+        <form class="add-form" id="addForm" novalidate>
+          <label class="visually-hidden" for="domainInput">Домен сайта</label>
+          <input
+            id="domainInput"
+            name="domain"
+            type="text"
+            inputmode="url"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="rutube.ru"
+          >
+          <button class="add-button" id="addButton" type="submit">Добавить</button>
+        </form>
+        <p class="error" id="formError" role="alert" hidden></p>
+        <p class="notice" id="formNotice" role="status" hidden></p>
+
+        <ul class="domain-list" id="domainList"></ul>
+        <p class="empty" id="emptyHint">Пока ни одного сайта не добавлено.</p>
+      </section>
+
+      <section class="notes">
+        <h3>Как это работает</h3>
+        <p>На сайтах из списка компрессор включается сам, когда Chrome разрешает захват звука вкладки. В новой вкладке Chrome разрешает его только после открытия расширения — нажмите иконку «Тихие диалоги» один раз, и компрессор включится сразу. Дальше на этой вкладке он будет включаться сам при перезагрузке и переходах между страницами того же домена. При переходе на поддомен Chrome снова попросит один раз нажать иконку.</p>
+        <p>При переходе на другой сайт обработка звука на вкладке выключается. Ручное выключение компрессора на сайте из списка действует до перезагрузки или перехода на другую страницу, включая переходы внутри сайта без перезагрузки.</p>
+      </section>
+    </main>
+    <script src="domains.js"></script>
+    <script src="options.js"></script>
+  </body>
+</html>

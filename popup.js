@@ -8,12 +8,15 @@ const volumeValue = document.getElementById('volumeValue');
 const volumeDb = document.getElementById('volumeDb');
 const resetButton = document.getElementById('reset');
 const errorEl = document.getElementById('error');
+const footnoteEl = document.getElementById('footnote');
+const openSettingsButton = document.getElementById('openSettings');
 
 let tabId = null;
 let processing = false;
 let ready = false;
 let busy = false;
 let volumeQueue = Promise.resolve();
+let autoDomain = null;
 
 function setError(message) {
   if (message) {
@@ -55,6 +58,12 @@ function renderProcessing() {
   statusEl.classList.toggle('is-on', processing);
 }
 
+function renderFootnote() {
+  footnoteEl.textContent = autoDomain
+    ? `Постоянное включение: ${autoDomain}`
+    : 'Только для этой вкладки';
+}
+
 function renderControls() {
   toggleButton.disabled = !ready || busy;
   resetButton.disabled = !ready || busy;
@@ -91,12 +100,25 @@ async function init() {
     if (!tab || tab.id == null) throw new Error('Не удалось определить вкладку');
     tabId = tab.id;
 
-    const state = await sendMessage({ type: 'getState', tabId });
+    let state = await sendMessage({ type: 'getState', tabId });
     if (state.error) throw new Error(state.error);
+
+    if (tab.url) {
+      const auto = await sendMessage({ type: 'autoEnable', tabId, url: tab.url });
+      if (auto.matched) autoDomain = auto.matched;
+      if (auto.ok === false) {
+        setError(`Не удалось включить компрессор автоматически: ${auto.error || 'неизвестная ошибка'}`);
+      }
+      if (auto.started) {
+        state = await sendMessage({ type: 'getState', tabId });
+        if (state.error) throw new Error(state.error);
+      }
+    }
 
     processing = Boolean(state.processing);
     renderVolume(clampVolume(state.volume) * 100);
     renderProcessing();
+    renderFootnote();
     ready = true;
     renderControls();
   } catch (error) {
@@ -156,6 +178,11 @@ resetButton.addEventListener('click', async () => {
     busy = false;
     renderControls();
   }
+});
+
+openSettingsButton.addEventListener('click', () => {
+  chrome.runtime.openOptionsPage();
+  window.close();
 });
 
 init();

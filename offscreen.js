@@ -154,7 +154,7 @@ async function buildGraph(mode) {
   activeMode = mode;
 }
 
-async function start({ streamId, tabId, volume, mode }) {
+async function start({ streamId, tabId, volume, mode, captureId }) {
   await stop();
   desiredVolume = clampVolume(volume);
 
@@ -184,7 +184,7 @@ async function start({ streamId, tabId, volume, mode }) {
     track?.addEventListener('ended', () => {
       if (stream !== mediaStream) return;
       stop().finally(() => {
-        chrome.runtime.sendMessage({ type: 'stream-ended', tabId }).catch(() => {});
+        chrome.runtime.sendMessage({ type: 'stream-ended', tabId, captureId }).catch(() => {});
       });
     });
   } catch (error) {
