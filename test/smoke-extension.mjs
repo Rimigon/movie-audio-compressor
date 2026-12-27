@@ -103,6 +103,11 @@ try {
   }
   if (!extensionId) throw new Error('service worker расширения не найден');
 
+  const manifestPermissions = JSON.parse(await evaluate(serviceWorkerUrl, 'JSON.stringify(chrome.runtime.getManifest().permissions)'));
+  if (!manifestPermissions.includes('scripting')) {
+    throw new Error('в manifest не хватает разрешения scripting');
+  }
+
   const page = await (await fetch(
     `${base}/json/new?${encodeURIComponent(`chrome-extension://${extensionId}/offscreen.html`)}`,
     { method: 'PUT' }
@@ -729,6 +734,65 @@ try {
   ) {
     throw new Error('страница настроек не сохраняет или не удаляет домены');
   }
+
+  const fullscreenTab = JSON.parse(await evaluate(serviceWorkerUrl, `(async () => {
+    const tabs = await chrome.tabs.query({ url: 'chrome-extension://${extensionId}/options.html' });
+    const tab = tabs[0];
+    const win = await chrome.windows.get(tab.windowId);
+    await chrome.storage.session.set({ activeTabId: tab.id, activeMode: 'compressor' });
+    return JSON.stringify({ tabId: tab.id, windowId: tab.windowId, before: win.state });
+  })()`));
+
+  const fullscreenEnter = JSON.parse(await evaluate(optionsPage.webSocketDebuggerUrl, `(async () => {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const response = await chrome.runtime.sendMessage({ type: 'fullscreen-enter' });
+    await wait(600);
+    return JSON.stringify({ response });
+  })()`));
+
+  const fullscreenEntered = JSON.parse(await evaluate(serviceWorkerUrl, `(async () => {
+    const win = await chrome.windows.get(${fullscreenTab.windowId});
+    const stored = await chrome.storage.session.get('fullscreenWindows');
+    return JSON.stringify({
+      state: win.state,
+      entry: stored.fullscreenWindows?.[${fullscreenTab.windowId}] ?? null
+    });
+  })()`));
+  console.log('Полноэкранный режим, вход:', JSON.stringify(fullscreenEntered));
+  if (
+    !fullscreenEnter.response?.ok ||
+    fullscreenEntered.state !== 'fullscreen' ||
+    fullscreenEntered.entry?.tabId !== fullscreenTab.tabId ||
+    fullscreenEntered.entry?.previousState !== fullscreenTab.before
+  ) {
+    throw new Error('окно не развернулось на весь экран при захвате вкладки');
+  }
+
+  const fullscreenExit = JSON.parse(await evaluate(optionsPage.webSocketDebuggerUrl, `(async () => {
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const response = await chrome.runtime.sendMessage({ type: 'fullscreen-exit' });
+    await wait(600);
+    return JSON.stringify({ response });
+  })()`));
+
+  const fullscreenExited = JSON.parse(await evaluate(serviceWorkerUrl, `(async () => {
+    const win = await chrome.windows.get(${fullscreenTab.windowId});
+    const stored = await chrome.storage.session.get('fullscreenWindows');
+    await chrome.storage.session.remove(['activeTabId', 'activeMode']);
+    return JSON.stringify({
+      state: win.state,
+      hasEntry: Object.prototype.hasOwnProperty.call(stored.fullscreenWindows ?? {}, ${fullscreenTab.windowId})
+    });
+  })()`));
+  console.log('Полноэкранный режим, выход:', JSON.stringify(fullscreenExited));
+  if (
+    !fullscreenExit.response?.ok ||
+    fullscreenExited.state !== fullscreenTab.before ||
+    fullscreenExited.hasEntry
+  ) {
+    throw new Error('окно не вернуло прежний размер после выхода из полноэкранного режима');
+  }
+
   console.log('OK');
 } finally {
   if (process.platform === 'win32') {

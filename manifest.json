@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
   "name": "Тихие диалоги",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Звук вкладки проходит через обработку под кино: диалоги громче, эффекты тише, плюс усиление громкости.",
   "minimum_chrome_version": "116",
   "permissions": [
     "tabCapture",
     "offscreen",
     "activeTab",
-    "storage"
+    "storage",
+    "scripting"
   ],
   "background": {
     "service_worker": "background.js"

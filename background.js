@@ -12,6 +12,7 @@ const AUTO_DOMAINS_KEY = 'autoDomains';
 const AUTO_SUPPRESSED_KEY = 'autoSuppressed';
 const AUTO_TAB_KEY = 'autoTabId';
 const ACTIVE_CAPTURE_KEY = 'activeCaptureId';
+const FULLSCREEN_WINDOWS_KEY = 'fullscreenWindows';
 
 let queue = Promise.resolve();
 
@@ -81,6 +82,106 @@ async function setAutoTabId(tabId) {
 
 async function clearAutoTabId() {
   await chrome.storage.session.remove(AUTO_TAB_KEY);
+}
+
+async function getFullscreenWindows() {
+  const stored = await chrome.storage.session.get({ [FULLSCREEN_WINDOWS_KEY]: {} });
+  const value = stored[FULLSCREEN_WINDOWS_KEY];
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+}
+
+async function setFullscreenWindows(windows) {
+  await chrome.storage.session.set({ [FULLSCREEN_WINDOWS_KEY]: windows });
+}
+
+async function ensureFullscreenHook(tabId) {
+  if (tabId == null) return false;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ['fullscreen.js']
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function applyPreviousWindowState(windowId, entry) {
+  if (!entry || !entry.previousState || entry.previousState === 'fullscreen') return;
+  try {
+    const window = await chrome.windows.get(windowId);
+    if (window && window.state === 'fullscreen') {
+      await chrome.windows.update(windowId, { state: entry.previousState });
+    }
+  } catch {}
+}
+
+async function enterFullscreenWindow(tabId, windowId) {
+  if (tabId == null || windowId == null) return;
+  const active = await getActive();
+  if (active.tabId !== tabId) return;
+  const windows = await getFullscreenWindows();
+  const existing = windows[windowId];
+  try {
+    const window = await chrome.windows.get(windowId);
+    if (!window || window.state === 'locked-fullscreen') return;
+    if (window.state === 'fullscreen') {
+      if (existing && existing.tabId !== tabId) {
+        windows[windowId] = { ...existing, tabId };
+        await setFullscreenWindows(windows);
+      }
+      return;
+    }
+    windows[windowId] = { tabId, previousState: window.state || 'normal' };
+    await setFullscreenWindows(windows);
+    try {
+      await chrome.windows.update(windowId, { state: 'fullscreen' });
+    } catch (error) {
+      delete windows[windowId];
+      await setFullscreenWindows(windows);
+      console.error('[Тихие диалоги]', error);
+    }
+  } catch {}
+}
+
+async function restoreFullscreenWindow(tabId, windowId) {
+  if (tabId == null || windowId == null) return;
+  const windows = await getFullscreenWindows();
+  const entry = windows[windowId];
+  if (!entry || entry.tabId !== tabId) return;
+  delete windows[windowId];
+  await setFullscreenWindows(windows);
+  await applyPreviousWindowState(windowId, entry);
+}
+
+async function restoreFullscreenForTab(tabId) {
+  if (tabId == null) return;
+  const windows = await getFullscreenWindows();
+  const entries = Object.entries(windows).filter(([, entry]) => entry && entry.tabId === tabId);
+  if (entries.length === 0) return;
+  for (const [windowId] of entries) delete windows[windowId];
+  await setFullscreenWindows(windows);
+  for (const [windowId, entry] of entries) {
+    await applyPreviousWindowState(Number(windowId), entry);
+  }
+}
+
+async function handleFullscreenTabRemoved(tabId, windowId, isWindowClosing) {
+  if (tabId == null || windowId == null) return;
+  const windows = await getFullscreenWindows();
+  const entry = windows[windowId];
+  if (!entry || entry.tabId !== tabId) return;
+  delete windows[windowId];
+  await setFullscreenWindows(windows);
+  if (!isWindowClosing) await applyPreviousWindowState(windowId, entry);
+}
+
+async function forgetFullscreenWindow(windowId) {
+  const windows = await getFullscreenWindows();
+  if (!windows[windowId]) return;
+  delete windows[windowId];
+  await setFullscreenWindows(windows);
 }
 
 async function hasOffscreen() {
@@ -216,6 +317,7 @@ async function startCapture(tabId, mode, { auto = false, streamId = null } = {})
   await setBadge(tabId, mode);
   if (auto) await setAutoTabId(tabId);
   else await clearAutoTabId();
+  await ensureFullscreenHook(tabId);
 }
 
 async function switchActiveMode(mode, { auto = false } = {}) {
@@ -231,6 +333,7 @@ async function switchActiveMode(mode, { auto = false } = {}) {
   await setBadge(active.tabId, mode);
   if (auto) await setAutoTabId(active.tabId);
   else await clearAutoTabId();
+  await ensureFullscreenHook(active.tabId);
 }
 
 async function autoEnableTab(tabId, url) {
@@ -438,6 +541,9 @@ async function isWindowFocused(windowId) {
 }
 
 async function handleTabUpdated(tabId, changeInfo) {
+  if (changeInfo.status === 'loading') {
+    await restoreFullscreenForTab(tabId);
+  }
   if (changeInfo.url || changeInfo.status === 'loading') {
     await clearAutoSuppressed(tabId);
   }
@@ -447,15 +553,30 @@ async function handleTabUpdated(tabId, changeInfo) {
   const url = tab && tab.url ? tab.url : null;
 
   if (!url) {
-    if (autoTabId === tabId) await stopCapture();
+    if (autoTabId === tabId) {
+      await stopCapture();
+    } else if (changeInfo.status === 'complete' && (await getActive()).tabId === tabId) {
+      if (!(await ensureFullscreenHook(tabId))) {
+        await restoreFullscreenForTab(tabId);
+        await stopCapture();
+      }
+    }
     return;
   }
 
   if (findMatchingDomain(url, await getAutoDomains())) {
-    if (!tab.active || !(await isWindowFocused(tab.windowId))) return;
-    await autoEnableTab(tabId, url);
+    if (tab.active && await isWindowFocused(tab.windowId)) {
+      await autoEnableTab(tabId, url);
+    }
   } else if (autoTabId === tabId) {
     await stopCapture();
+  }
+
+  if (changeInfo.status === 'complete' && (await getActive()).tabId === tabId) {
+    if (!(await ensureFullscreenHook(tabId))) {
+      await restoreFullscreenForTab(tabId);
+      await stopCapture();
+    }
   }
 }
 
@@ -470,14 +591,39 @@ function resetSessionState() {
   return enqueue(async () => {
     await clearAllAutoSuppressed();
     await clearActive();
+    await chrome.storage.session.remove(FULLSCREEN_WINDOWS_KEY);
   });
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || message.target === 'offscreen') return;
 
   if (message.type === 'stream-ended') {
     enqueue(() => handleStreamEnded(message.tabId, message.captureId));
+    return;
+  }
+
+  if (message.type === 'fullscreen-enter') {
+    const tab = sender?.tab;
+    if (tab && tab.id != null && tab.windowId != null) {
+      enqueue(() => enterFullscreenWindow(tab.id, tab.windowId)).then(
+        () => sendResponse({ ok: true }),
+        () => sendResponse({ ok: false })
+      );
+      return true;
+    }
+    return;
+  }
+
+  if (message.type === 'fullscreen-exit') {
+    const tab = sender?.tab;
+    if (tab && tab.id != null && tab.windowId != null) {
+      enqueue(() => restoreFullscreenWindow(tab.id, tab.windowId)).then(
+        () => sendResponse({ ok: true }),
+        () => sendResponse({ ok: false })
+      );
+      return true;
+    }
     return;
   }
 
@@ -528,11 +674,16 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
   enqueue(() => handleTabActivated(tabId));
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => {
+chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
   enqueue(async () => {
     await clearAutoSuppressed(tabId);
     await handleStreamEnded(tabId);
+    await handleFullscreenTabRemoved(tabId, removeInfo?.windowId, Boolean(removeInfo?.isWindowClosing));
   });
+});
+
+chrome.windows.onRemoved.addListener((windowId) => {
+  enqueue(() => forgetFullscreenWindow(windowId));
 });
 
 chrome.runtime.onInstalled.addListener(() => {
